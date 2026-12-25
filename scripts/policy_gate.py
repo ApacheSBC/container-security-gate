@@ -1,206 +1,208 @@
 #!/usr/bin/env python3
-"""
-Container Image Security Policy Gate
-Scans a Docker image with Trivy and Grype, enforces a CVE threshold policy,
-and exits non-zero to fail a CI/CD pipeline if the policy is violated.
-"""
-
-import subprocess
-import json
-import sys
+"""Evaluate locally available container images against Trivy and Grype findings."""
 import argparse
+import json
+import subprocess
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
+
+SEVERITY = {"HIGH": 1, "CRITICAL": 2}
+VALID_SEVERITIES = {"UNKNOWN", "NEGLIGIBLE", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
 
 
-# ── Policy defaults (can be overridden via CLI args) ──────────────────────────
-DEFAULT_POLICY = {
-    "fail_on_critical": True,
-    "fail_on_high": True,
-    "max_critical": 0,   # Zero tolerance for CRITICAL
-    "max_high": 0,       # Zero tolerance for HIGH
-}
+class ScanError(Exception):
+    """Scanner execution or output could not be trusted."""
 
 
-def run_trivy(image: str) -> dict:
-    """Run Trivy and return parsed JSON results."""
-    print(f"\n[*] Running Trivy against {image}...")
-    cmd = [
-        "trivy", "image",
-        "--severity", "HIGH,CRITICAL",
-        "--format", "json",
-        "--quiet",
-        image
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode not in (0, 1):  # Trivy exits 1 when vulns found
-        print(f"[!] Trivy error: {result.stderr}")
-        sys.exit(2)
-
-    data = json.loads(result.stdout)
-    counts = {"CRITICAL": 0, "HIGH": 0, "findings": []}
-
-    for resource in data.get("Results", []):
-        for vuln in resource.get("Vulnerabilities", []) or []:
-            severity = vuln.get("Severity", "").upper()
-            if severity in ("CRITICAL", "HIGH"):
-                counts[severity] += 1
-                counts["findings"].append({
-                    "tool": "trivy",
-                    "id": vuln.get("VulnerabilityID"),
-                    "severity": severity,
-                    "package": vuln.get("PkgName"),
-                    "installed": vuln.get("InstalledVersion"),
-                    "fixed": vuln.get("FixedVersion", "No fix available"),
-                })
-
-    print(f"    Trivy → CRITICAL: {counts['CRITICAL']}, HIGH: {counts['HIGH']}")
-    return counts
+def nonnegative(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("threshold must be non-negative")
+    return number
 
 
-def run_grype(image: str) -> dict:
-    """Run Grype and return parsed JSON results."""
-    print(f"[*] Running Grype against {image}...")
-    cmd = [
-        "grype", image,
-        "--output", "json",
-        "--quiet",
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode not in (0, 1):
-        print(f"[!] Grype error: {result.stderr}")
-        sys.exit(2)
-
-    data = json.loads(result.stdout)
-    counts = {"CRITICAL": 0, "HIGH": 0, "findings": []}
-
-    for match in data.get("matches", []):
-        severity = match.get("vulnerability", {}).get("severity", "").upper()
-        if severity in ("CRITICAL", "HIGH"):
-            counts[severity] += 1
-            counts["findings"].append({
-                "tool": "grype",
-                "id": match["vulnerability"].get("id"),
-                "severity": severity,
-                "package": match.get("artifact", {}).get("name"),
-                "installed": match.get("artifact", {}).get("version"),
-                "fixed": (match["vulnerability"].get("fix", {}) or {}).get("versions", ["No fix available"]),
-            })
-
-    print(f"    Grype → CRITICAL: {counts['CRITICAL']}, HIGH: {counts['HIGH']}")
-    return counts
+def image_reference(value):
+    if not value or value.startswith("-") or any(c.isspace() for c in value):
+        raise argparse.ArgumentTypeError("specify a Docker image name, ID or digest")
+    return value
 
 
-def evaluate_policy(trivy: dict, grype: dict, policy: dict) -> tuple[bool, dict]:
-    """Merge results and apply the policy gate. Returns (passed, report)."""
+def scan_json(tool, argv):
+    try:
+        # Without a scanner-specific severity failure flag, only exit 0 is success.
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ScanError(f"{tool} execution failed: {type(exc).__name__}") from exc
+    if result.returncode != 0:
+        raise ScanError(f"{tool} exited {result.returncode}; inspect scanner availability")
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise ScanError(f"{tool} returned invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise ScanError(f"{tool} returned an invalid report object")
+    return data
 
-    # Use the HIGHER count from either tool (conservative approach)
-    critical = max(trivy["CRITICAL"], grype["CRITICAL"])
-    high = max(trivy["HIGH"], grype["HIGH"])
 
-    # Deduplicate findings by CVE ID
-    seen = set()
-    all_findings = []
-    for f in trivy["findings"] + grype["findings"]:
-        if f["id"] not in seen:
-            seen.add(f["id"])
-            all_findings.append(f)
+def required_list(value, field):
+    if not isinstance(value, list):
+        raise ScanError(f"Missing or invalid {field} array")
+    return value
 
+
+def record(tool, vulnerability_id, severity, package, version, fixed):
+    values = (vulnerability_id, severity, package, version)
+    if not all(isinstance(v, str) and v.strip() for v in values):
+        raise ScanError(f"{tool} finding missing required identity or severity")
+    severity = severity.upper()
+    if severity not in VALID_SEVERITIES:
+        raise ScanError(f"{tool} returned unexpected severity: {severity}")
+    if severity not in SEVERITY:
+        return None
+    return {
+        "tool": tool,
+        "id": vulnerability_id.upper(),
+        "severity": severity,
+        "package": package,
+        "installed": version,
+        "fixed": fixed,
+    }
+
+
+def parse_trivy(data):
+    results = required_list(data.get("Results"), "Trivy Results")
+    if not results:
+        raise ScanError("Trivy returned no scan targets; coverage is unverified")
+    findings = []
+    for resource in results:
+        if not isinstance(resource, dict):
+            raise ScanError("Invalid Trivy scan target")
+        values = resource.get("Vulnerabilities")
+        if values is None:
+            continue  # Valid target with no reported vulnerabilities.
+        for item in required_list(values, "Trivy Vulnerabilities"):
+            if not isinstance(item, dict):
+                raise ScanError("Invalid Trivy finding")
+            finding = record("trivy", item.get("VulnerabilityID"), item.get("Severity"),
+                             item.get("PkgName"), item.get("InstalledVersion"),
+                             item.get("FixedVersion") or None)
+            if finding:
+                findings.append(finding)
+    return findings
+
+
+def parse_grype(data):
+    findings = []
+    for match in required_list(data.get("matches"), "Grype matches"):
+        if not isinstance(match, dict):
+            raise ScanError("Invalid Grype match")
+        vuln, artifact = match.get("vulnerability"), match.get("artifact")
+        if not isinstance(vuln, dict) or not isinstance(artifact, dict):
+            raise ScanError("Grype match missing vulnerability or artifact")
+        fix = vuln.get("fix") or {}
+        if not isinstance(fix, dict):
+            raise ScanError("Invalid Grype fix metadata")
+        finding = record("grype", vuln.get("id"), vuln.get("severity"),
+                         artifact.get("name"), artifact.get("version"),
+                         fix.get("versions") or None)
+        if finding:
+            findings.append(finding)
+    return findings
+
+
+def run_trivy(image):
+    return parse_trivy(scan_json("Trivy", [
+        "trivy", "image", "--image-src", "docker", "--scanners", "vuln",
+        "--severity", "HIGH,CRITICAL", "--exit-code", "0", "--format", "json",
+        "--quiet", image,
+    ]))
+
+
+def run_grype(image):
+    return parse_grype(scan_json("Grype", [
+        "grype", f"docker:{image}", "--output", "json", "--quiet",
+    ]))
+
+
+def key(finding):
+    return (finding["id"], finding["package"], finding["installed"])
+
+
+def combine(findings):
+    """Merge matching advisory/package/version records, retaining source evidence."""
+    records = {}
+    for item in findings:
+        identity = key(item)
+        entry = records.setdefault(identity, {
+            "id": item["id"], "package": item["package"], "installed": item["installed"],
+            "severity": item["severity"], "sources": {},
+        })
+        if SEVERITY[item["severity"]] > SEVERITY[entry["severity"]]:
+            entry["severity"] = item["severity"]
+        evidence = {"severity": item["severity"], "fixed": item["fixed"]}
+        source = entry["sources"].setdefault(item["tool"], [])
+        if evidence not in source:
+            source.append(evidence)
+    return sorted(records.values(), key=lambda x: (-SEVERITY[x["severity"]], key(x)))
+
+
+def counts(records):
+    return {s: sum(r["severity"] == s for r in records) for s in SEVERITY}
+
+
+def evaluate_policy(trivy, grype, max_critical=0, max_high=0, allow_high=False):
+    if max_critical < 0 or max_high < 0:
+        raise ValueError("thresholds must be non-negative")
+    merged = combine(trivy + grype)
+    total = counts(merged)
     violations = []
-    if policy["fail_on_critical"] and critical > policy["max_critical"]:
-        violations.append(
-            f"CRITICAL CVEs: {critical} found, {policy['max_critical']} allowed"
-        )
-    if policy["fail_on_high"] and high > policy["max_high"]:
-        violations.append(
-            f"HIGH CVEs: {high} found, {policy['max_high']} allowed"
-        )
-
-    passed = len(violations) == 0
-    report = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "policy": policy,
-        "summary": {
-            "trivy_critical": trivy["CRITICAL"],
-            "trivy_high": trivy["HIGH"],
-            "grype_critical": grype["CRITICAL"],
-            "grype_high": grype["HIGH"],
-            "effective_critical": critical,
-            "effective_high": high,
-            "unique_cves": len(seen),
-        },
-        "violations": violations,
-        "passed": passed,
-        "findings": sorted(all_findings, key=lambda x: (x["severity"], x["id"])),
-    }
-    return passed, report
-
-
-def print_report(report: dict, image: str):
-    """Print a human-readable summary to stdout."""
-    status = "✅ PASSED" if report["passed"] else "❌ FAILED"
-    s = report["summary"]
-
-    print("\n" + "═" * 60)
-    print(f"  SECURITY POLICY GATE REPORT — {status}")
-    print("═" * 60)
-    print(f"  Image   : {image}")
-    print(f"  Scanned : {report['timestamp']}")
-    print(f"  Unique CVEs found: {s['unique_cves']}")
-    print()
-    print(f"  {'Tool':<10} {'CRITICAL':>10} {'HIGH':>8}")
-    print(f"  {'─'*10} {'─'*10} {'─'*8}")
-    print(f"  {'Trivy':<10} {s['trivy_critical']:>10} {s['trivy_high']:>8}")
-    print(f"  {'Grype':<10} {s['grype_critical']:>10} {s['grype_high']:>8}")
-    print(f"  {'Effective':<10} {s['effective_critical']:>10} {s['effective_high']:>8}")
-
-    if report["violations"]:
-        print("\n  POLICY VIOLATIONS:")
-        for v in report["violations"]:
-            print(f"    ✗ {v}")
-
-    print("═" * 60)
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="Container Image Security Policy Gate (Trivy + Grype)"
-    )
-    parser.add_argument("image", help="Docker image to scan (e.g. python:3.6-slim)")
-    parser.add_argument("--max-critical", type=int, default=DEFAULT_POLICY["max_critical"],
-                        help="Max allowed CRITICAL CVEs (default: 0)")
-    parser.add_argument("--max-high", type=int, default=DEFAULT_POLICY["max_high"],
-                        help="Max allowed HIGH CVEs (default: 0)")
-    parser.add_argument("--allow-high", action="store_true",
-                        help="Don't fail on HIGH CVEs (only fail on CRITICAL)")
-    parser.add_argument("--output-json", metavar="FILE",
-                        help="Write full JSON report to this file")
-    args = parser.parse_args()
-
-    policy = {
-        "fail_on_critical": True,
-        "fail_on_high": not args.allow_high,
-        "max_critical": args.max_critical,
-        "max_high": args.max_high,
+    if total["CRITICAL"] > max_critical:
+        violations.append(f"CRITICAL: {total['CRITICAL']} exceeds {max_critical}")
+    if not allow_high and total["HIGH"] > max_high:
+        violations.append(f"HIGH: {total['HIGH']} exceeds {max_high}")
+    return {
+        "policy": {"max_critical": max_critical, "max_high": max_high, "allow_high": allow_high},
+        "summary": {"trivy": counts(combine(trivy)), "grype": counts(combine(grype)),
+                    "combined": total, "unique_advisory_ids": len({r["id"] for r in merged})},
+        "violations": violations, "passed": not violations,
+        "outcome": "rejected" if violations else "passed", "findings": merged,
     }
 
-    print(f"\n{'═'*60}")
-    print(f"  Container Security Policy Gate")
-    print(f"  Scanning: {args.image}")
-    print(f"{'═'*60}")
 
-    trivy_results = run_trivy(args.image)
-    grype_results = run_grype(args.image)
-    passed, report = evaluate_policy(trivy_results, grype_results, policy)
-    print_report(report, args.image)
+def write_report(path, report):
+    if path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    if args.output_json:
-        with open(args.output_json, "w") as f:
-            json.dump(report, f, indent=2)
-        print(f"\n  Full JSON report saved to: {args.output_json}")
 
-    # Exit code drives the pipeline — this is the gate
-    sys.exit(0 if passed else 1)
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=image_reference, help="Local Docker image to scan")
+    parser.add_argument("--max-critical", type=nonnegative, default=0)
+    parser.add_argument("--max-high", type=nonnegative, default=0)
+    parser.add_argument("--allow-high", action="store_true", help="Disable HIGH threshold (explicit exception)")
+    parser.add_argument("--output-json", metavar="FILE", help="Write structured audit report")
+    args = parser.parse_args(argv)
+    context = {"image": args.image, "timestamp": datetime.now(timezone.utc).isoformat()}
+    try:
+        report = evaluate_policy(run_trivy(args.image), run_grype(args.image),
+                                 args.max_critical, args.max_high, args.allow_high)
+        report.update(context)
+        write_report(args.output_json, report)
+    except (ScanError, OSError) as exc:
+        reason = str(exc)
+        error_report = {**context, "outcome": "error", "passed": False, "error": reason}
+        try:
+            write_report(args.output_json, error_report)
+        except OSError:
+            pass
+        print(f"SCAN ERROR: {reason}", file=sys.stderr)
+        return 2
+    print(json.dumps({k: report[k] for k in ("image", "outcome", "summary", "violations")}, indent=2))
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
